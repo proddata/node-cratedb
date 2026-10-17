@@ -20,7 +20,7 @@ describe('CrateDBCursor', () => {
   };
 
   beforeAll(async () => {
-    container = await new GenericContainer('crate').withExposedPorts(4200).start();
+    container = await new GenericContainer('crate:6.4.5').withExposedPorts(4200).start();
     const mappedPort = container.getMappedPort(4200);
     const host = container.getHost();
 
@@ -71,8 +71,7 @@ describe('CrateDBCursor', () => {
         { id: 3, name: 'Charlie' },
       ]);
 
-      const fetchNoRows = await cursor.fetchMany(0);
-      expect(fetchNoRows).toEqual([]);
+      await expect(cursor.fetchMany(0)).rejects.toThrow('size must be a positive integer');
 
       const remainingRows = await cursor.fetchAll();
       expect(remainingRows).toEqual([{ id: 4, name: 'David' }]);

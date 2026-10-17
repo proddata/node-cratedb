@@ -27,7 +27,7 @@ export class StatementGenerator {
     // Build primary key clause if any
     const primaryKeys = Object.keys(schema)
       .filter((col) => (schema[col] as BaseColumnDefinition).primaryKey)
-      .map((col) => `"${col}"`)
+      .map((col) => this.quoteIdentifierPart(col))
       .join(', ');
     const primaryKeyClause = primaryKeys ? `, PRIMARY KEY(${primaryKeys})` : '';
 
@@ -36,24 +36,25 @@ export class StatementGenerator {
 
     // Partition clause
     if (options?.partitionedBy?.length) {
-      const partitionCols = options.partitionedBy.map((col) => `"${col}"`).join(', ');
+      const partitionCols = options.partitionedBy.map((col) => this.quoteIdentifierPart(col)).join(', ');
       query += ` PARTITIONED BY (${partitionCols})`;
     }
 
     // Cluster clause
-    if (options?.clusteredBy || options?.numberOfShards) {
-      if (options.clusteredBy && options.numberOfShards) {
-        query += ` CLUSTERED BY ("${options.clusteredBy}") INTO ${options.numberOfShards} SHARDS`;
+    if (options?.numberOfShards !== undefined) this.shardCount(options.numberOfShards);
+    if (options?.clusteredBy || options?.numberOfShards !== undefined) {
+      if (options.clusteredBy && options.numberOfShards !== undefined) {
+        query += ` CLUSTERED BY (${this.quoteIdentifierPart(options.clusteredBy)}) INTO ${this.shardCount(options.numberOfShards)} SHARDS`;
       } else if (options.clusteredBy) {
-        query += ` CLUSTERED BY ("${options.clusteredBy}")`;
-      } else if (options.numberOfShards) {
-        query += ` CLUSTERED INTO ${options.numberOfShards} SHARDS`;
+        query += ` CLUSTERED BY (${this.quoteIdentifierPart(options.clusteredBy)})`;
+      } else if (options.numberOfShards !== undefined) {
+        query += ` CLUSTERED INTO ${this.shardCount(options.numberOfShards)} SHARDS`;
       }
     }
 
     // Replicas clause
     if (options?.numberOfReplicas !== undefined) {
-      query += ` WITH (number_of_replicas = '${options.numberOfReplicas}')`;
+      query += ` WITH (number_of_replicas = ${this.quoteString(String(options.numberOfReplicas))})`;
     }
 
     return query + ';';
@@ -64,14 +65,24 @@ export class StatementGenerator {
   }
 
   public static insert(tableName: string, keys: string[], primaryKeys: string[] | null): string {
+    if (keys.length === 0) throw new Error('Insert requires at least one column');
+    if (primaryKeys?.some((key) => !keys.includes(key))) {
+      throw new Error('Primary keys must be included in insert columns');
+    }
     const placeholders = keys.map(() => '?').join(', ');
-    const columns = keys.map((key) => `"${key}"`).join(', ');
+    const columns = keys.map((key) => this.quoteIdentifierPart(key)).join(', ');
     let query = `INSERT INTO ${this.quoteIdentifier(tableName)} (${columns}) VALUES (${placeholders})`;
 
     if (primaryKeys && primaryKeys.length > 0) {
       const nonPrimaryKeys = keys.filter((key) => !primaryKeys.includes(key));
-      const updates = nonPrimaryKeys.map((key) => `"${key}" = excluded."${key}"`).join(', ');
-      const pkClause = primaryKeys.map((key) => `"${key}"`).join(', ');
+      const updates = nonPrimaryKeys
+        .map((key) => `${this.quoteIdentifierPart(key)} = excluded.${this.quoteIdentifierPart(key)}`)
+        .join(', ');
+      const pkClause = primaryKeys.map((key) => this.quoteIdentifierPart(key)).join(', ');
+      if (!updates) {
+        query += ' ON CONFLICT DO NOTHING';
+        return query + ';';
+      }
       query += ` ON CONFLICT (${pkClause}) DO UPDATE SET ${updates}`;
     } else {
       query += ' ON CONFLICT DO NOTHING';
@@ -93,8 +104,19 @@ export class StatementGenerator {
 
     // Build options clause
     if (options && Object.keys(options).length > 0) {
+      const allowedOptions = new Set(['max_num_segments', 'only_expunge_deletes', 'flush']);
       const optionsClauses = Object.entries(options)
-        .map(([key, value]) => `${key}=${Serializer.serialize(value)}`)
+        .map(([key, value]) => {
+          if (
+            !allowedOptions.has(key) ||
+            (key === 'max_num_segments'
+              ? !Number.isSafeInteger(value) || (value as number) < 1
+              : typeof value !== 'boolean')
+          ) {
+            throw new Error(`Invalid optimize option: ${key}`);
+          }
+          return `${key}=${Serializer.serialize(value)}`;
+        })
         .join(', ');
       query += ` WITH (${optionsClauses})`;
     }
@@ -103,8 +125,11 @@ export class StatementGenerator {
     if (partitions && Object.keys(partitions).length > 0) {
       const partitionClauses = Object.entries(partitions)
         .map(([key, value]) => {
-          const val = typeof value === 'string' ? `'${value}'` : value;
-          return `${key}=${val}`;
+          const val = typeof value === 'string' ? this.quoteString(value) : value;
+          if (typeof value === 'number' && !Number.isFinite(value)) {
+            throw new Error(`Invalid partition value: ${key}`);
+          }
+          return `${this.quoteIdentifierPart(key)}=${val}`;
         })
         .join(', ');
       query += ` PARTITION (${partitionClauses})`;
@@ -133,8 +158,26 @@ export class StatementGenerator {
   private static quoteIdentifier(tableName: string): string {
     return tableName
       .split('.')
-      .map((part) => `"${part}"`)
+      .map((part) => this.quoteIdentifierPart(part))
       .join('.');
+  }
+
+  private static quoteIdentifierPart(part: string): string {
+    if (typeof part !== 'string' || !part || part.includes('\0')) {
+      throw new Error('SQL identifier must be a non-empty string without NUL');
+    }
+    return `"${part.replaceAll('"', '""')}"`;
+  }
+
+  private static quoteString(value: string): string {
+    return `'${value.replaceAll("'", "''")}'`;
+  }
+
+  private static shardCount(value: number): number {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new Error('numberOfShards must be a positive integer');
+    }
+    return value;
   }
 
   private static _prepareOptions(options: Record<string, unknown>): {
@@ -155,11 +198,11 @@ export class StatementGenerator {
       const objectProps = Object.entries(definition.properties || {})
         .map(([key, prop]) => this.buildColumnDefinition(key, prop))
         .join(', ');
-      return `"${colName}" OBJECT${objectMode} AS (${objectProps})`;
+      return `${this.quoteIdentifierPart(colName)} OBJECT${objectMode} AS (${objectProps})`;
     }
     const baseDefinition = definition as BaseColumnDefinition;
     // Regular column definition
-    let colDef = `"${colName}" ${definition.type.toUpperCase()}`;
+    let colDef = `${this.quoteIdentifierPart(colName)} ${definition.type.toUpperCase()}`;
     if (baseDefinition.notNull) colDef += ' NOT NULL';
     if (baseDefinition.defaultValue !== undefined) colDef += ` DEFAULT ${baseDefinition.defaultValue}`;
     if (baseDefinition.generatedAlways) colDef += ` GENERATED ALWAYS AS (${baseDefinition.generatedAlways})`;

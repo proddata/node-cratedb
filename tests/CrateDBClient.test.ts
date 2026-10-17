@@ -30,7 +30,7 @@ describe('CrateDBClient Integration Tests', () => {
   };
 
   beforeAll(async () => {
-    container = await new GenericContainer('crate').withExposedPorts(4200).start();
+    container = await new GenericContainer('crate:6.4.5').withExposedPorts(4200).start();
     const mappedPort = container.getMappedPort(4200);
     const host = container.getHost();
 

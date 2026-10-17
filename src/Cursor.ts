@@ -38,9 +38,14 @@ export class Cursor {
       throw new Error('Cursor is already open');
     }
     // Start a transaction and declare the cursor
-    await this._execute('BEGIN');
-    await this._execute(`DECLARE ${this.cursorName} NO SCROLL CURSOR WITH HOLD FOR ${this.sql}`);
-    this.isOpen = true;
+    try {
+      await this._execute('BEGIN');
+      await this._execute(`DECLARE ${this.cursorName} NO SCROLL CURSOR WITH HOLD FOR ${this.sql}`);
+      this.isOpen = true;
+    } catch (error) {
+      this.agent.destroy();
+      throw error;
+    }
   }
 
   async fetchOne(): Promise<CrateDBRecord | null> {
@@ -50,11 +55,10 @@ export class Cursor {
   }
 
   async fetchMany(size = 10): Promise<Array<CrateDBRecord>> {
-    if (size < 1) {
-      // Return an empty array if size is less than 1
-      return [];
-    }
     this._ensureOpen();
+    if (!Number.isSafeInteger(size) || size < 1) {
+      throw new RangeError('size must be a positive integer');
+    }
     return await this._execute(`FETCH ${size} FROM ${this.cursorName}`);
   }
 
@@ -82,11 +86,13 @@ export class Cursor {
   async close(): Promise<void> {
     this._ensureOpen();
     // Close the cursor and end the transaction
-    await this._execute(`CLOSE ${this.cursorName}`);
-    await this._execute('COMMIT');
-    this.isOpen = false;
-    // Destroy the agent's socket connections to ensure the TCP connection is closed
-    this.agent.destroy();
+    try {
+      await this._execute(`CLOSE ${this.cursorName}`);
+      await this._execute('COMMIT');
+    } finally {
+      this.isOpen = false;
+      this.agent.destroy();
+    }
   }
 
   async _execute(sql: string): Promise<Array<CrateDBRecord>> {
@@ -96,7 +102,7 @@ export class Cursor {
         httpOptions: this.cursorOptions,
       });
 
-      if (!response.rows || !response.rowcount) {
+      if (!Array.isArray(response.rows)) {
         return [];
       }
 
@@ -115,7 +121,12 @@ export class Cursor {
     return rows.map((row) => {
       const obj: Record<string, unknown> = {};
       cols.forEach((col, index) => {
-        obj[col] = (row as unknown[])[index];
+        Object.defineProperty(obj, col, {
+          value: (row as unknown[])[index],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       });
       return obj;
     });

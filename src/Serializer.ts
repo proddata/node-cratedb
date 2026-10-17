@@ -27,8 +27,10 @@ export class Serializer {
   static deserialize(str: string, config: DeserializationConfig): CrateDBBaseResponse {
     try {
       return this._deserialize(str, config);
-    } catch {
-      throw new DeserializationError('Deserialization of response body failed');
+    } catch (error) {
+      throw new DeserializationError('Deserialization of response body failed', {
+        cause: error instanceof Error ? error : new Error(String(error)),
+      });
     }
   }
 
@@ -88,9 +90,9 @@ export class Serializer {
     //if number is greater than Number.MAX_SAFE_INTEGER and not a float
     if (
       typeof value === 'number' &&
-      value > Number.MAX_SAFE_INTEGER &&
+      Math.abs(value) > Number.MAX_SAFE_INTEGER &&
       context !== null &&
-      !context.source.includes('.')
+      /^-?\d+$/.test(context.source)
     ) {
       return BigInt(context.source);
     }

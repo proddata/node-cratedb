@@ -1,4 +1,4 @@
-import { CrateDBErrorResponse } from '../interfaces';
+import { CrateDBBulkResponse, CrateDBErrorResponse } from '../interfaces';
 
 export class CrateDBError extends Error {
   constructor(
@@ -30,5 +30,16 @@ export class RequestError extends Error {
     super(message, options);
     this.name = 'RequestError';
     Object.setPrototypeOf(this, RequestError.prototype);
+  }
+}
+
+export class BulkRequestError extends Error {
+  constructor(
+    public readonly failedIndices: number[],
+    public readonly response: CrateDBBulkResponse
+  ) {
+    super(`CrateDB bulk request failed for ${failedIndices.length} row(s)`);
+    this.name = 'BulkRequestError';
+    Object.setPrototypeOf(this, BulkRequestError.prototype);
   }
 }

@@ -121,7 +121,7 @@ describe('StatementGenerator SQL Generation', () => {
     const options = { max_num_segments: 1 };
     const partitions = { partition: '1', partition2: 2 };
     expect(StatementGenerator.optimize(tableName, options, partitions)).toBe(
-      `OPTIMIZE TABLE "my_table" WITH (max_num_segments=1) PARTITION (partition='1', partition2=2);`
+      `OPTIMIZE TABLE "my_table" WITH (max_num_segments=1) PARTITION ("partition"='1', "partition2"=2);`
     );
   });
 

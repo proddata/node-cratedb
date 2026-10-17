@@ -11,10 +11,17 @@ export interface CrateDBConfig {
   ssl: boolean;
   keepAlive: boolean;
   maxConnections: number;
+  timeoutMs: number;
+  maxResponseBytes: number | null;
   deserialization: DeserializationConfig;
   rowMode?: 'array' | 'object';
   compression: CompressionOptions;
 }
+
+export type CrateDBClientOptions = Omit<Partial<CrateDBConfig>, 'deserialization' | 'compression'> & {
+  deserialization?: Partial<DeserializationConfig>;
+  compression?: Partial<CompressionOptions>;
+};
 
 type CompressionOptions = {
   request: 'gzip' | 'none';
@@ -30,6 +37,11 @@ export type DeserializationConfig = {
 export type QueryConfig = {
   rowMode?: 'array' | 'object';
   httpOptions?: RequestOptions;
+  timeoutMs?: number;
+};
+
+export type BulkOptions = {
+  allowPartialSuccess?: boolean;
 };
 
 export interface CrateDBBaseResponse {
@@ -58,7 +70,7 @@ export interface CrateDBBaseResponse {
 export interface CrateDBResponse extends CrateDBBaseResponse {
   cols: string[];
   col_types: number[];
-  rows: unknown[][];
+  rows: Array<unknown[] | CrateDBRecord>;
   rowcount: number;
   duration: number;
 }

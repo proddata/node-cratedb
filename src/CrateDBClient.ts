@@ -6,6 +6,7 @@ import { Cursor } from './Cursor.js';
 import { Serializer } from './Serializer.js';
 import {
   CrateDBConfig,
+  CrateDBClientOptions,
   CrateDBBaseResponse,
   CrateDBResponse,
   CrateDBBulkResponse,
@@ -15,8 +16,9 @@ import {
   ColumnDefinition,
   TableOptions,
   QueryConfig,
+  BulkOptions,
 } from './interfaces';
-import { CrateDBError, DeserializationError, RequestError } from './utils/Error.js';
+import { BulkRequestError, CrateDBError, DeserializationError, RequestError } from './utils/Error.js';
 import { StatementGenerator } from './StatementGenerator.js';
 import zlib from 'zlib';
 import { promisify } from 'util';
@@ -33,6 +35,8 @@ const defaultConfig: CrateDBConfig = {
   defaultSchema: process.env.CRATEDB_DEFAULT_SCHEMA || null, // Default schema for queries
   keepAlive: true, // Enable persistent connections by default
   maxConnections: 20,
+  timeoutMs: 60000,
+  maxResponseBytes: null,
   deserialization: {
     long: 'number',
     timestamp: 'date',
@@ -51,17 +55,48 @@ export class CrateDBClient {
   private protocol: 'http' | 'https';
   private httpOptions: http.RequestOptions;
 
-  constructor(config = {}) {
-    const cfg: CrateDBConfig = { ...defaultConfig, ...config };
-
-    // Parse connection string if provided
-    if (cfg.connectionString) {
-      const parsed = new URL(cfg.connectionString);
-      cfg.user = cfg.user || parsed.username;
-      cfg.password = cfg.password || parsed.password;
-      cfg.host = parsed.hostname;
-      cfg.port = cfg.port || parseInt(parsed.port, 10);
-      cfg.ssl = cfg.ssl || parsed.protocol === 'https:';
+  constructor(config: CrateDBClientOptions = {}) {
+    let urlConfig: Partial<CrateDBConfig> = {};
+    if (config.connectionString) {
+      const parsed = new URL(config.connectionString);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('connectionString must use http or https');
+      }
+      if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+        throw new Error('connectionString must not contain a path, query, or fragment');
+      }
+      urlConfig = {
+        host: parsed.hostname,
+        port: parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80,
+        ssl: parsed.protocol === 'https:',
+        ...(parsed.username ? { user: decodeURIComponent(parsed.username) } : {}),
+        ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
+      };
+    }
+    const cfg: CrateDBConfig = {
+      ...defaultConfig,
+      ...urlConfig,
+      ...config,
+      deserialization: { ...defaultConfig.deserialization, ...config.deserialization },
+      compression: { ...defaultConfig.compression, ...config.compression },
+    };
+    if (!cfg.host || !Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) {
+      throw new Error('Invalid CrateDB host or port');
+    }
+    if (!Number.isSafeInteger(cfg.timeoutMs) || cfg.timeoutMs < 1) {
+      throw new Error('timeoutMs must be a positive integer');
+    }
+    if (cfg.maxResponseBytes !== null && (!Number.isSafeInteger(cfg.maxResponseBytes) || cfg.maxResponseBytes < 1)) {
+      throw new Error('maxResponseBytes must be a positive integer or null');
+    }
+    if (!Number.isSafeInteger(cfg.maxConnections) || cfg.maxConnections < 1) {
+      throw new Error('maxConnections must be a positive integer');
+    }
+    if (!['array', 'object'].includes(cfg.rowMode ?? 'array')) {
+      throw new Error('rowMode must be array or object');
+    }
+    if (!['gzip', 'none'].includes(cfg.compression.request) || !['gzip', 'none'].includes(cfg.compression.response)) {
+      throw new Error('Invalid compression option');
     }
 
     // Set up HTTP(S) agent options based on configuration
@@ -118,13 +153,27 @@ export class CrateDBClient {
   }
 
   async *streamQuery(sql: string, batchSize: number = 100): AsyncGenerator<CrateDBRecord, void, unknown> {
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
+      throw new RangeError('batchSize must be a positive integer');
+    }
     const cursor = this.createCursor(sql);
-
+    let primaryError: unknown;
     try {
       await cursor.open();
       yield* cursor.iterate(batchSize);
+    } catch (error) {
+      primaryError = error;
+      throw error;
     } finally {
-      await cursor.close();
+      if (cursor.isOpen) {
+        try {
+          await cursor.close();
+        } catch (error) {
+          // A cleanup error is reported only when it cannot hide the query error.
+          // eslint-disable-next-line no-unsafe-finally
+          if (primaryError === undefined) throw error;
+        }
+      }
     }
   }
 
@@ -142,6 +191,7 @@ export class CrateDBClient {
     const options = {
       ...this.httpOptions,
       ...config?.httpOptions,
+      timeoutMs: config?.timeoutMs,
       body,
     };
 
@@ -159,7 +209,7 @@ export class CrateDBClient {
     }
   }
 
-  async executeMany(stmt: string, bulk_args: unknown[][]): Promise<CrateDBBulkResponse> {
+  async executeMany(stmt: string, bulk_args: unknown[][], bulkOptions: BulkOptions = {}): Promise<CrateDBBulkResponse> {
     const startRequestTime = Date.now();
     let body: string;
     try {
@@ -178,9 +228,12 @@ export class CrateDBClient {
       res.bulk_errors = (res.results || [])
         .map((result, i) => (result.rowcount === -2 ? i : null))
         .filter((i) => i !== null);
+      if (res.bulk_errors.length && !bulkOptions.allowPartialSuccess) {
+        throw new BulkRequestError(res.bulk_errors, res);
+      }
       return res;
     } catch (error: unknown) {
-      if (error instanceof CrateDBError || error instanceof DeserializationError) {
+      if (error instanceof CrateDBError || error instanceof DeserializationError || error instanceof BulkRequestError) {
         throw error;
       } else if (error instanceof Error) {
         throw new RequestError(`CrateDB bulk request failed: ${error.message}`, { cause: error });
@@ -241,7 +294,8 @@ export class CrateDBClient {
   async insertMany(
     tableName: string,
     objectArray: Record<string, unknown>[],
-    primaryKeys: string[] | null = null
+    primaryKeys: string[] | null = null,
+    options: BulkOptions = {}
   ): Promise<CrateDBBulkResponse> {
     const startInsertMany = Date.now();
     // Validate inputs
@@ -271,7 +325,7 @@ export class CrateDBClient {
     const query = StatementGenerator.insert(tableName, uniqueKeys, primaryKeys);
 
     // Execute the query with bulk arguments
-    const response = await this.executeMany(query, bulkArgs);
+    const response = await this.executeMany(query, bulkArgs, options);
     const elapsedTime = Date.now() - startInsertMany;
     response.durations.preparation = elapsedTime - response.durations.request - (response.durations.cratedb ?? 0);
 
@@ -356,13 +410,13 @@ export class CrateDBClient {
     const actualSchema = table ? schema : 'doc';
 
     const query = StatementGenerator.getPrimaryKeys();
-    const response = await this.execute(query, [actualSchema, actualTable]);
+    const response = await this.execute(query, [actualSchema, actualTable], { rowMode: 'array' });
 
     if (!response.rows || response.rows.length === 0) {
       return [];
     }
 
-    return response.rows.map((row) => row[0] as string);
+    return response.rows.map((row) => (row as unknown[])[0] as string);
   }
 
   private _addDurations(startRequestTime: number, response: CrateDBBaseResponse): CrateDBBaseResponse {
@@ -378,8 +432,15 @@ export class CrateDBClient {
     return response;
   }
 
-  async _makeRequest(options: http.RequestOptions & { body?: string | Buffer }): Promise<CrateDBBaseResponse> {
-    let requestBody = options.body;
+  async _makeRequest(
+    options: http.RequestOptions & { body?: string | Buffer; timeoutMs?: number }
+  ): Promise<CrateDBBaseResponse> {
+    const { body, timeoutMs: timeoutOverride, ...requestOptions } = options;
+    const timeoutMs = timeoutOverride ?? this.cfg.timeoutMs;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+      throw new Error('timeoutMs must be a positive integer');
+    }
+    let requestBody = body;
     const headers = { ...options.headers };
     const requestBodySize = requestBody ? Buffer.byteLength(requestBody) : 0;
     let encodedSize = requestBodySize;
@@ -394,31 +455,49 @@ export class CrateDBClient {
     }
 
     // Wrap the HTTP request in a promise.
+    const startRequestTime = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const { response, data } = await new Promise<{
       response: http.IncomingMessage;
       data: Buffer[];
     }>((resolve, reject) => {
       const protocolHandler = this.protocol === 'https' ? https : http;
-      const req = protocolHandler.request({ ...options, headers }, (response) => {
+      const req = protocolHandler.request({ ...requestOptions, headers }, (response) => {
         const data: Buffer[] = [];
-        response.on('data', (chunk: Buffer) => data.push(chunk));
+        let responseBytes = 0;
+        response.on('data', (chunk: Buffer) => {
+          responseBytes += chunk.length;
+          if (this.cfg.maxResponseBytes !== null && responseBytes > this.cfg.maxResponseBytes) {
+            const error = new Error(`CrateDB response exceeded ${this.cfg.maxResponseBytes} bytes`);
+            reject(error);
+            response.destroy(error);
+            return;
+          }
+          data.push(chunk);
+        });
         response.on('end', () => resolve({ response, data }));
+        response.on('error', reject);
+        response.on('aborted', () => reject(new Error('CrateDB response was aborted')));
+        response.on('close', () => {
+          if (!response.complete) reject(new Error('CrateDB response closed before completion'));
+        });
       });
-      req.on('error', (err) =>
-        reject(new Error(`Request failed: ${err.message}\nStack trace: ${err.stack}`, { cause: err }))
-      );
+      req.on('error', reject);
+      timer = setTimeout(() => req.destroy(new Error(`CrateDB request timed out after ${timeoutMs}ms`)), timeoutMs);
       req.end(requestBody);
-    });
+    }).finally(() => clearTimeout(timer));
 
-    const requestDuration =
-      Date.now() - (response.headers.date ? new Date(response.headers.date).getTime() : Date.now());
+    const requestDuration = Date.now() - startRequestTime;
     let rawResponse = Buffer.concat(data);
     const responseBodySize = rawResponse.length;
 
     // Decompress the response if gzip encoded.
     if (response.headers['content-encoding'] === 'gzip') {
       try {
-        rawResponse = await promisify(zlib.gunzip)(rawResponse);
+        rawResponse = await promisify(zlib.gunzip)(
+          rawResponse,
+          this.cfg.maxResponseBytes === null ? {} : { maxOutputLength: this.cfg.maxResponseBytes }
+        );
       } catch (error) {
         if (error instanceof Error) {
           throw new Error(`Failed to decompress response: ${error.message}`, { cause: error });
@@ -435,11 +514,11 @@ export class CrateDBClient {
       parsedResponse = Serializer.deserialize(rawResponse.toString(), this.cfg.deserialization);
     } catch (err) {
       if (err instanceof Error) {
-        throw new Error(`Failed to parse response: ${err.message}. Raw response: ${rawResponse.toString()}`, {
+        throw new Error(`Failed to parse response: ${err.message}`, {
           cause: err,
         });
       } else {
-        throw new Error(`Failed to parse response: ${String(err)}. Raw response: ${rawResponse.toString()}`, {
+        throw new Error(`Failed to parse response: ${String(err)}`, {
           cause: err,
         });
       }
@@ -461,7 +540,10 @@ export class CrateDBClient {
         },
       };
     } else {
-      throw CrateDBError.fromResponse(parsedResponse as CrateDBErrorResponse, response.statusCode!);
+      if (parsedResponse.error) {
+        throw CrateDBError.fromResponse(parsedResponse as CrateDBErrorResponse, response.statusCode);
+      }
+      throw new Error(`CrateDB returned HTTP ${response.statusCode} without an error body`);
     }
   }
 
@@ -490,7 +572,12 @@ export class CrateDBClient {
           // Only set property if column name is a string
           if (typeof col === 'string') {
             // Preserve null/undefined values
-            obj[col] = row[index];
+            Object.defineProperty(obj, col, {
+              value: row[index],
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
           }
         });
         return obj;
@@ -501,9 +588,28 @@ export class CrateDBClient {
   }
 
   public getConfig(): Readonly<CrateDBConfig> {
-    return this.cfg;
+    return {
+      ...this.cfg,
+      deserialization: { ...this.cfg.deserialization },
+      compression: { ...this.cfg.compression },
+    };
   }
   public getHttpOptions(): Readonly<http.RequestOptions> {
-    return this.httpOptions;
+    return { ...this.httpOptions, headers: { ...this.httpOptions.headers } };
+  }
+
+  public close(): void {
+    this.httpAgent.destroy();
   }
 }
+
+export { BulkRequestError, CrateDBError, DeserializationError, RequestError } from './utils/Error.js';
+export type {
+  BulkOptions,
+  CrateDBBulkResponse,
+  CrateDBClientOptions,
+  CrateDBConfig,
+  CrateDBRecord,
+  CrateDBResponse,
+  QueryConfig,
+} from './interfaces.js';
