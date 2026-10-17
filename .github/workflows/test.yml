@@ -6,17 +6,23 @@ on:
       - main
     paths:
       - 'src/**/*'
-      - 'test/**/*'
+      - 'tests/**/*'
       - 'package.json'
-      - 'tsconfig.json'
+      - 'package-lock.json'
+      - 'tsconfig*.json'
+      - 'eslint.config.js'
+      - 'vitest.config.ts'
   pull_request:
     branches:
       - main
     paths:
       - 'src/**/*'
-      - 'test/**/*'
+      - 'tests/**/*'
       - 'package.json'
-      - 'tsconfig.json'
+      - 'package-lock.json'
+      - 'tsconfig*.json'
+      - 'eslint.config.js'
+      - 'vitest.config.ts'
 
 jobs:
   test:
@@ -24,7 +30,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: ['22.x', '23.x']
+        node-version: ['24.x', '26.x']
 
     steps:
       - name: Checkout code
@@ -36,13 +42,7 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Run lint
-        run: npm run lint
-
-      - name: Run format check
-        run: npx prettier --check 'src/**/*.{ts,tsx,js,jsx}'
-
-      - name: Run tests
-        run: npm test
+      - name: Run checks and build
+        run: npm run ci

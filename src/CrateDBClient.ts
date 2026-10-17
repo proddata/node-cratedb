@@ -384,8 +384,6 @@ export class CrateDBClient {
     const requestBodySize = requestBody ? Buffer.byteLength(requestBody) : 0;
     let encodedSize = requestBodySize;
     let encodingDuration = 0;
-    let requestDuration = 0;
-    let deserializationDuration = 0;
 
     // Compress the request body if needed.
     if (this.cfg.compression.request === 'gzip' && requestBody) {
@@ -406,11 +404,14 @@ export class CrateDBClient {
         response.on('data', (chunk: Buffer) => data.push(chunk));
         response.on('end', () => resolve({ response, data }));
       });
-      req.on('error', (err) => reject(new Error(`Request failed: ${err.message}\nStack trace: ${err.stack}`)));
+      req.on('error', (err) =>
+        reject(new Error(`Request failed: ${err.message}\nStack trace: ${err.stack}`, { cause: err }))
+      );
       req.end(requestBody);
     });
 
-    requestDuration = Date.now() - (response.headers.date ? new Date(response.headers.date).getTime() : Date.now());
+    const requestDuration =
+      Date.now() - (response.headers.date ? new Date(response.headers.date).getTime() : Date.now());
     let rawResponse = Buffer.concat(data);
     const responseBodySize = rawResponse.length;
 
@@ -420,9 +421,9 @@ export class CrateDBClient {
         rawResponse = await promisify(zlib.gunzip)(rawResponse);
       } catch (error) {
         if (error instanceof Error) {
-          throw new Error(`Failed to decompress response: ${error.message}`);
+          throw new Error(`Failed to decompress response: ${error.message}`, { cause: error });
         } else {
-          throw new Error(`Failed to decompress response: ${String(error)}`);
+          throw new Error(`Failed to decompress response: ${String(error)}`, { cause: error });
         }
       }
     }
@@ -434,12 +435,16 @@ export class CrateDBClient {
       parsedResponse = Serializer.deserialize(rawResponse.toString(), this.cfg.deserialization);
     } catch (err) {
       if (err instanceof Error) {
-        throw new Error(`Failed to parse response: ${err.message}. Raw response: ${rawResponse.toString()}`);
+        throw new Error(`Failed to parse response: ${err.message}. Raw response: ${rawResponse.toString()}`, {
+          cause: err,
+        });
       } else {
-        throw new Error(`Failed to parse response: ${String(err)}. Raw response: ${rawResponse.toString()}`);
+        throw new Error(`Failed to parse response: ${String(err)}. Raw response: ${rawResponse.toString()}`, {
+          cause: err,
+        });
       }
     }
-    deserializationDuration = Date.now() - startDeserializationTime;
+    const deserializationDuration = Date.now() - startDeserializationTime;
 
     if (response.statusCode === 200) {
       return {
